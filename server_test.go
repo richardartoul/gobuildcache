@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/richardartoul/gobuildcache/pkg/backends"
 	"github.com/richardartoul/gobuildcache/pkg/locking"
@@ -52,7 +54,7 @@ func createTestCacheProg(t *testing.T, readOnly bool) (*CacheProg, string) {
 	backend := backends.NewNoop()
 	locker := locking.NewNoOpGroup()
 
-	cp, err := NewCacheProg(backend, locker, cacheDir, false, false, false, readOnly, "")
+	cp, err := NewCacheProg(backend, locker, cacheDir, false, false, false, readOnly, "", false)
 	if err != nil {
 		os.RemoveAll(cacheDir)
 		t.Fatalf("Failed to create CacheProg: %v", err)
@@ -340,7 +342,7 @@ func TestWriteStatsFile_FailureCounters(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := tt.backend()
-			cp, err := NewCacheProg(backend, locking.NewNoOpGroup(), t.TempDir(), false, false, false, false, "")
+			cp, err := NewCacheProg(backend, locking.NewNoOpGroup(), t.TempDir(), false, false, false, false, "", false)
 			if err != nil {
 				t.Fatalf("Failed to create CacheProg: %v", err)
 			}
@@ -389,6 +391,60 @@ func TestWriteStatsFile_FailureCounters(t *testing.T) {
 				if got[key] != wantVal {
 					t.Errorf("%s = %v, expected %v", key, got[key], wantVal)
 				}
+			}
+		})
+	}
+}
+
+type stubBodyFailBackend struct {
+	bodyErr error
+	data    []byte
+}
+
+type errBodyReader struct{ err error }
+
+func (r *errBodyReader) Read([]byte) (int, error) { return 0, r.err }
+func (r *errBodyReader) Close() error             { return nil }
+
+func (b *stubBodyFailBackend) Put([]byte, []byte, io.Reader, int64) error { return nil }
+func (b *stubBodyFailBackend) Close() error                               { return nil }
+func (b *stubBodyFailBackend) Clear() error                               { return nil }
+func (b *stubBodyFailBackend) Get([]byte) ([]byte, io.ReadCloser, int64, *time.Time, bool, error) {
+	now := time.Now()
+	if b.bodyErr != nil {
+		return []byte("output-1"), &errBodyReader{err: b.bodyErr}, 16, &now, false, nil
+	}
+	return []byte("output-1"), io.NopCloser(strings.NewReader(string(b.data))), int64(len(b.data)), &now, false, nil
+}
+
+func TestBackendFallback_GetErrorsBecomeMisses(t *testing.T) {
+	tests := []struct {
+		name       string
+		backend    backends.Backend
+		compressed bool
+	}{
+		{"backend error", backends.NewError(backends.NewNoop(), 1.0), false},
+		{"uncompressed body read error", &stubBodyFailBackend{bodyErr: errors.New("body read timeout")}, false},
+		{"compressed body read error", &stubBodyFailBackend{bodyErr: errors.New("body read timeout")}, true},
+		{"corrupt compressed object", &stubBodyFailBackend{data: []byte("not-valid-lz4")}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cp, err := NewCacheProg(tt.backend, locking.NewNoOpGroup(), t.TempDir(), false, false, tt.compressed, false, "", true)
+			if err != nil {
+				t.Fatalf("NewCacheProg: %v", err)
+			}
+
+			resp, err := cp.handleGet(&Request{Command: CmdGet, ActionID: []byte("action-1")})
+			if err != nil || resp.Err != "" || !resp.Miss {
+				t.Fatalf("handleGet = (miss=%v, resp.Err=%q, err=%v), want clean miss", resp.Miss, resp.Err, err)
+			}
+			if got := cp.failedGets.Load(); got != 1 {
+				t.Errorf("failedGets = %d, want 1", got)
+			}
+			if got := cp.backendBytesRead.Load(); got != 0 {
+				t.Errorf("backendBytesRead = %d, want 0", got)
 			}
 		})
 	}
