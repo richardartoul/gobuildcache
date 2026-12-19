@@ -404,11 +404,11 @@ func TestGetEnvDurationWithPrefix(t *testing.T) {
 		envVars  map[string]string
 		expected time.Duration
 	}{
-		{name: "returns default when neither env var is set", envVars: map[string]string{}, expected: 5 * time.Second},
+		{name: "returns default when neither env var is set", envVars: map[string]string{}, expected: 10 * time.Second},
 		{name: "returns unprefixed value", envVars: map[string]string{"TEST_DURATION": "2s"}, expected: 2 * time.Second},
 		{name: "prefixed value takes precedence", envVars: map[string]string{"TEST_DURATION": "2s", "GOBUILDCACHE_TEST_DURATION": "250ms"}, expected: 250 * time.Millisecond},
 		{name: "invalid prefixed value falls back to unprefixed", envVars: map[string]string{"TEST_DURATION": "2s", "GOBUILDCACHE_TEST_DURATION": "soon"}, expected: 2 * time.Second},
-		{name: "invalid value falls back to default", envVars: map[string]string{"TEST_DURATION": "10"}, expected: 5 * time.Second},
+		{name: "invalid value falls back to default", envVars: map[string]string{"TEST_DURATION": "10"}, expected: 10 * time.Second},
 	}
 
 	for _, tt := range tests {
@@ -418,7 +418,7 @@ func TestGetEnvDurationWithPrefix(t *testing.T) {
 			for k, v := range tt.envVars {
 				t.Setenv(k, v)
 			}
-			if got := getEnvDurationWithPrefix("TEST_DURATION", 5*time.Second); got != tt.expected {
+			if got := getEnvDurationWithPrefix("TEST_DURATION", 10*time.Second); got != tt.expected {
 				t.Errorf("getEnvDurationWithPrefix() = %v, expected %v", got, tt.expected)
 			}
 		})

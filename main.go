@@ -17,6 +17,7 @@ import (
 var (
 	debug           bool
 	printStats      bool
+	statsDir        string
 	backendType     string
 	lockingType     string
 	lockDir         string
@@ -32,6 +33,8 @@ var (
 	compression     bool
 	asyncBackend    bool
 	readOnly        bool
+	backendFallback bool
+	backendTimeout  time.Duration
 )
 
 func main() {
@@ -70,6 +73,7 @@ func runServerCommand() {
 		serverFlags            = flag.NewFlagSet("server", flag.ExitOnError)
 		debugDefault           = getEnvBoolWithPrefix("DEBUG", false)
 		printStatsDefault      = getEnvBoolWithPrefix("PRINT_STATS", true)
+		statsDirDefault        = getEnvWithPrefix("STATS_DIR", "")
 		backendDefault         = getEnvWithPrefix("BACKEND_TYPE", getEnv("BACKEND", "disk"))
 		lockTypeDefault        = getEnvWithPrefix("LOCK_TYPE", "fslock")
 		lockDirDefault         = getEnvWithPrefix("LOCK_DIR", filepath.Join(os.TempDir(), "gobuildcache", "locks"))
@@ -85,9 +89,12 @@ func runServerCommand() {
 		compressionDefault     = getEnvBoolWithPrefix("COMPRESSION", true)
 		asyncBackendDefault    = getEnvBoolWithPrefix("ASYNC_BACKEND", true)
 		readOnlyDefault        = getEnvBoolWithPrefix("READ_ONLY", false)
+		backendFallbackDefault = getEnvBoolWithPrefix("BACKEND_FALLBACK", false)
+		backendTimeoutDefault  = getEnvDurationWithPrefix("BACKEND_TIMEOUT", backends.DefaultBackendTimeout)
 	)
 	serverFlags.BoolVar(&debug, "debug", debugDefault, "Enable debug logging to stderr (env: DEBUG)")
 	serverFlags.BoolVar(&printStats, "stats", printStatsDefault, "Print cache statistics on exit (env: PRINT_STATS)")
+	serverFlags.StringVar(&statsDir, "stats-dir", statsDirDefault, "Directory to write a JSON statistics file to on exit, one file per process; empty disables (env: STATS_DIR)")
 	serverFlags.StringVar(&backendType, "backend", backendDefault, "Backend type: disk (local only), s3, gcs, azblob (env: BACKEND_TYPE)")
 	serverFlags.StringVar(&lockingType, "lock-type", lockTypeDefault, "Locking type: memory (in-memory), fslock (filesystem) (env: LOCK_TYPE)")
 	serverFlags.StringVar(&lockDir, "lock-dir", lockDirDefault, "Lock directory for fslock (env: LOCK_DIR)")
@@ -103,6 +110,8 @@ func runServerCommand() {
 	serverFlags.BoolVar(&compression, "compression", compressionDefault, "Enable LZ4 compression for backend storage (env: COMPRESSION)")
 	serverFlags.BoolVar(&asyncBackend, "async-backend", asyncBackendDefault, "Enable async backend writer for non-blocking PUT operations (env: ASYNC_BACKEND)")
 	serverFlags.BoolVar(&readOnly, "read-only", readOnlyDefault, "Read-only mode: allow cache reads but skip writes (env: READ_ONLY)")
+	serverFlags.BoolVar(&backendFallback, "backend-fallback", backendFallbackDefault, "Fall back to the local cache on backend errors instead of failing the build (env: BACKEND_FALLBACK)")
+	serverFlags.DurationVar(&backendTimeout, "backend-timeout", backendTimeoutDefault, "Per-request timeout for remote backend operations, e.g. 30s; 0 disables (env: BACKEND_TIMEOUT)")
 
 	serverFlags.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [flags]\n\n", os.Args[0])
@@ -114,6 +123,7 @@ func runServerCommand() {
 		fmt.Fprintf(os.Stderr, "  The prefixed version takes precedence if both are set.\n\n")
 		fmt.Fprintf(os.Stderr, "  DEBUG            Enable debug logging (true/false)\n")
 		fmt.Fprintf(os.Stderr, "  PRINT_STATS      Print cache statistics on exit (true/false)\n")
+		fmt.Fprintf(os.Stderr, "  STATS_DIR        Directory for per-process JSON statistics files written on exit\n")
 		fmt.Fprintf(os.Stderr, "  BACKEND_TYPE     Backend type (disk, s3, gcs, azblob)\n")
 		fmt.Fprintf(os.Stderr, "  LOCK_TYPE        Deduplication type (memory, fslock)\n")
 		fmt.Fprintf(os.Stderr, "  LOCK_DIR         Lock directory for fslock\n")
@@ -131,6 +141,8 @@ func runServerCommand() {
 		fmt.Fprintf(os.Stderr, "  COMPRESSION      Enable LZ4 compression (true/false)\n")
 		fmt.Fprintf(os.Stderr, "  ASYNC_BACKEND    Enable async backend writer (true/false)\n")
 		fmt.Fprintf(os.Stderr, "  READ_ONLY        Read-only mode: allow reads, skip writes (true/false)\n")
+		fmt.Fprintf(os.Stderr, "  BACKEND_FALLBACK Fall back to the local cache on backend errors (true/false)\n")
+		fmt.Fprintf(os.Stderr, "  BACKEND_TIMEOUT  Per-request timeout for remote backend operations, e.g. 30s (0 disables)\n")
 		fmt.Fprintf(os.Stderr, "\nNote: Command-line flags take precedence over environment variables.\n")
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  # Run with disk backend using flags:\n")
@@ -364,7 +376,7 @@ func runServer() {
 		fmt.Fprintf(os.Stderr, "[INFO] Read-only mode enabled: cache reads allowed, writes skipped\n")
 	}
 
-	prog, err := NewCacheProg(backend, lockingGroup, cacheDir, debug, printStats, compression, readOnly)
+	prog, err := NewCacheProg(backend, lockingGroup, cacheDir, debug, printStats, compression, readOnly, statsDir, backendFallback)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating cache program: %v\n", err)
 		os.Exit(1)
@@ -416,6 +428,10 @@ func clearLocalCache(cacheDir string) error {
 }
 
 func createBackend() (backends.Backend, error) {
+	if backendTimeout < 0 {
+		return nil, fmt.Errorf("backend timeout must be non-negative, got %v", backendTimeout)
+	}
+
 	backendType = strings.ToLower(backendType)
 
 	var backend backends.Backend
@@ -442,7 +458,9 @@ func createBackend() (backends.Backend, error) {
 			return nil, fmt.Errorf("GCS bucket is required for GCS backend (set via -gcs-bucket flag or GCS_BUCKET env var)")
 		}
 
-		backend, err = backends.NewGCS(gcsBucket, gcsPrefix)
+		backend, err = backends.NewGCS(gcsBucket, gcsPrefix, backends.GCSConfig{
+			Timeout: backendTimeout,
+		})
 
 	case "azblob":
 		if azblobContainer == "" {
@@ -456,8 +474,25 @@ func createBackend() (backends.Backend, error) {
 		return nil, fmt.Errorf("unknown backend type: %s (supported: disk, s3, gcs, azblob)", backendType)
 	}
 
+	logLevel := slog.LevelInfo
+	if debug {
+		logLevel = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: logLevel,
+	}))
+
 	if err != nil {
-		return nil, err
+		// backendFallback is only set by the server command, so clear commands still fail here.
+		if !backendFallback {
+			return nil, err
+		}
+		logger.Warn("backend unavailable at startup, using only the local cache for this build", "backend", backendType, "error", err)
+		backend = backends.NewNoop()
+		if debug {
+			backend = backends.NewDebug(backend)
+		}
+		return backend, nil
 	}
 
 	// Wrap with error backend if error rate is configured
@@ -468,14 +503,6 @@ func createBackend() (backends.Backend, error) {
 
 	// Wrap with async backend if enabled
 	if asyncBackend {
-		// Create logger for async backend
-		logLevel := slog.LevelInfo
-		if debug {
-			logLevel = slog.LevelDebug
-		}
-		logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-			Level: logLevel,
-		}))
 		backend = backends.NewAsyncBackendWriter(backend, logger)
 		if debug {
 			fmt.Fprintf(os.Stderr, "[INFO] Async backend writer enabled\n")
@@ -503,6 +530,7 @@ func resolveS3Config() (backends.S3Config, error) {
 		SecretAccessKey: getEnvWithPrefix("AWS_SECRET_ACCESS_KEY", ""),
 		SessionToken:    getEnvWithPrefix("AWS_SESSION_TOKEN", ""),
 		UsePathStyle:    getEnvBoolWithPrefix("AWS_S3_USE_PATH_STYLE", false),
+		Timeout:         backendTimeout,
 	}
 
 	// Validate that credentials are either both set or both unset.
@@ -524,6 +552,7 @@ func resolveAzBlobConfig() backends.AzBlobConfig {
 		Account:          getEnvWithPrefix("AZURE_ACCOUNT", ""),
 		ConnectionString: getEnvWithPrefix("AZURE_STORAGE_CONNECTION_STRING", ""),
 		SASToken:         getEnvWithPrefix("AZURE_SAS_TOKEN", ""),
+		Timeout:          backendTimeout,
 	}
 }
 
@@ -627,7 +656,7 @@ func getEnvFloatWithPrefix(key string, defaultValue float64) float64 {
 	return getEnvFloat(key, defaultValue)
 }
 
-// getEnvDuration gets a time.Duration environment variable (e.g. "5s") or returns a default value.
+// getEnvDuration gets a time.Duration environment variable (e.g. "10s") or returns a default value.
 func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
 	value := os.Getenv(key)
 	if value == "" {
