@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -23,8 +25,9 @@ import (
 type AzBlobConfig struct {
 	// Account is the storage account name, used to build the service endpoint
 	// (https://<account>.blob.core.windows.net). When set, account-based auth
-	// (DefaultAzureCredential, or SASToken if provided) is used in preference to
-	// any ConnectionString, matching Microsoft's recommended order.
+	// (DefaultAzureCredential, or AccessToken or SASToken if provided) is used
+	// in preference to any ConnectionString, matching Microsoft's recommended
+	// order.
 	Account string
 	// ConnectionString typically embeds the storage account key (Shared Key),
 	// which Microsoft recommends disallowing. It is the least-preferred method
@@ -35,6 +38,12 @@ type AzBlobConfig struct {
 	// access signature. A user delegation SAS (signed with Entra credentials
 	// rather than the account key) is recommended. A leading "?" is optional.
 	SASToken string
+	// AccessToken, if set (together with Account), is a Microsoft Entra access
+	// token for https://storage.azure.com/ used as-is. gobuildcache cannot
+	// refresh it, so it must outlive the build. It lets a CI job mint one token
+	// and share it with every gobuildcache process, instead of each process
+	// acquiring its own through DefaultAzureCredential.
+	AccessToken string
 	// Timeout bounds each Azure request, including reading a GET body. Zero means no limit.
 	Timeout time.Duration
 }
@@ -54,8 +63,9 @@ type AzBlob struct {
 // files will be stored. prefix is an optional prefix for all blob names.
 //
 // Authentication follows Microsoft's recommended order of preference:
-//   - cfg.Account set, no SAS: DefaultAzureCredential (managed identity, az
-//     login, env vars, etc.) — Microsoft's recommended approach.
+//   - cfg.Account set, no access token or SAS: DefaultAzureCredential (managed
+//     identity, az login, env vars, etc.) — Microsoft's recommended approach.
+//   - cfg.Account set with cfg.AccessToken: the given Entra access token.
 //   - cfg.Account set with cfg.SASToken: shared access signature (a user
 //     delegation SAS is preferred).
 //   - cfg.ConnectionString (Shared Key): least preferred, used only when
@@ -71,12 +81,18 @@ func NewAzBlob(containerName, prefix string, cfg AzBlobConfig) (*AzBlob, error) 
 		// string, matching Microsoft's recommended order (Entra ID / SAS over
 		// Shared Key). Within the family, DefaultAzureCredential (Entra ID /
 		// managed identity) is the default — Microsoft's top recommendation —
-		// and a SAS is used only when a token is explicitly provided.
-		if cfg.SASToken != "" {
+		// and an access token or a SAS is used only when explicitly provided.
+		switch {
+		case cfg.AccessToken != "" && cfg.SASToken != "":
+			return nil, fmt.Errorf("set either AZURE_ACCESS_TOKEN or AZURE_SAS_TOKEN, not both")
+		case cfg.AccessToken != "":
+			url := fmt.Sprintf("https://%s.blob.core.windows.net/", cfg.Account)
+			client, err = azblob.NewClient(url, staticTokenCredential{token: cfg.AccessToken}, nil)
+		case cfg.SASToken != "":
 			sas := strings.TrimPrefix(cfg.SASToken, "?")
 			url := fmt.Sprintf("https://%s.blob.core.windows.net/?%s", cfg.Account, sas)
 			client, err = azblob.NewClientWithNoCredential(url, nil)
-		} else {
+		default:
 			cred, cerr := azidentity.NewDefaultAzureCredential(nil)
 			if cerr != nil {
 				return nil, fmt.Errorf("failed to create Azure credential: %w", cerr)
@@ -87,13 +103,15 @@ func NewAzBlob(containerName, prefix string, cfg AzBlobConfig) (*AzBlob, error) 
 	case cfg.SASToken != "":
 		// A SAS token needs the account name to build the endpoint.
 		return nil, fmt.Errorf("azblob SAS auth requires AZURE_ACCOUNT")
+	case cfg.AccessToken != "":
+		return nil, fmt.Errorf("azblob access token auth requires AZURE_ACCOUNT")
 	case cfg.ConnectionString != "":
 		// Shared Key via a connection string is the least-preferred mechanism
 		// (Microsoft recommends disallowing it), so it is used only when no
 		// account-based credentials are configured.
 		client, err = azblob.NewClientFromConnectionString(cfg.ConnectionString, nil)
 	default:
-		return nil, fmt.Errorf("azblob backend requires AZURE_ACCOUNT (DefaultAzureCredential), AZURE_ACCOUNT + AZURE_SAS_TOKEN (SAS), or AZURE_STORAGE_CONNECTION_STRING")
+		return nil, fmt.Errorf("azblob backend requires AZURE_ACCOUNT (DefaultAzureCredential), AZURE_ACCOUNT + AZURE_ACCESS_TOKEN (Entra access token), AZURE_ACCOUNT + AZURE_SAS_TOKEN (SAS), or AZURE_STORAGE_CONNECTION_STRING")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Azure client: %w", err)
@@ -247,4 +265,16 @@ func (a *AzBlob) actionIDToKey(actionID []byte) string {
 		return a.prefix + hexID
 	}
 	return hexID
+}
+
+// staticTokenCredential serves an access token minted outside gobuildcache. The
+// token's expiry is unknown here, so ExpiresOn stays zero: azcore then asks for
+// the token before every request, which is cheap, and an expired token surfaces
+// as the service's own authentication error.
+type staticTokenCredential struct {
+	token string
+}
+
+func (c staticTokenCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	return azcore.AccessToken{Token: c.token}, nil
 }

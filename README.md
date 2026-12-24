@@ -248,7 +248,22 @@ go build ./...
 go test ./...
 ```
 
-3. **Connection string** (convenience fallback, as this embeds an access key). 
+3. **Explicit Microsoft Entra access token** (when one token should serve every
+   `gobuildcache` process, such as in CI). Set `GOBUILDCACHE_AZURE_ACCESS_TOKEN`
+   together with `GOBUILDCACHE_AZURE_ACCOUNT`:
+```bash
+export GOCACHEPROG=gobuildcache
+export GOBUILDCACHE_BACKEND_TYPE=azblob
+export GOBUILDCACHE_AZBLOB_CONTAINER=$CONTAINER_NAME
+export GOBUILDCACHE_AZURE_ACCOUNT=$STORAGE_ACCOUNT_NAME
+export GOBUILDCACHE_AZURE_ACCESS_TOKEN=$(az account get-access-token --resource https://storage.azure.com/ --query accessToken -o tsv)
+go build ./...
+go test ./...
+```
+
+The access token is used as-is and cannot be refreshed by `gobuildcache`. Ensure it remains valid for the duration of the build. The identity it was issued to needs the role described under [Azure Credentials Permissions](#azure-credentials-permissions).
+
+4. **Connection string** (convenience fallback, as this embeds an access key). 
    Set `GOBUILDCACHE_AZURE_STORAGE_CONNECTION_STRING`:
 ```bash
 export GOCACHEPROG=gobuildcache
@@ -262,7 +277,7 @@ go test ./...
 #### Azure Credentials Permissions
 
 When using **`DefaultAzureCredential`** (managed identity, service principal, or
-`az login`), the identity needs a role that allows reading, writing, deleting, and
+`az login`) or an explicit access token, the identity needs a role that allows reading, writing, deleting, and
 listing blobs on the container. The built-in **Storage Blob Data Contributor** role
 covers every operation `gobuildcache` performs (upload cache objects, download cache
 objects, delete objects and list them for clearing). Grant it with the Azure CLI:
@@ -397,6 +412,7 @@ All environment variables support both `GOBUILDCACHE_<KEY>` and `<KEY>` forms (e
 | `-azblob-container` | `GOBUILDCACHE_AZBLOB_CONTAINER` | (none) | Azure container name (required for Azure) |
 | `-azblob-prefix` | `GOBUILDCACHE_AZBLOB_PREFIX` | (empty) | Azure blob prefix |
 | (env var only) | `GOBUILDCACHE_AZURE_ACCOUNT` | (none) | Azure storage account name (used with `DefaultAzureCredential`) |
+| (env var only) | `GOBUILDCACHE_AZURE_ACCESS_TOKEN` | (none) | Explicit Microsoft Entra access token for Azure Storage; bypasses `DefaultAzureCredential` |
 | (env var only) | `GOBUILDCACHE_AZURE_STORAGE_CONNECTION_STRING` | (none) | Azure connection string (takes precedence over `AZURE_ACCOUNT`) |
 | `-debug` | `GOBUILDCACHE_DEBUG` | `false` | Enable debug logging |
 | `-stats` | `GOBUILDCACHE_PRINT_STATS` | `true` | Print cache statistics on exit |
