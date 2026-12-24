@@ -133,6 +133,7 @@ func runServerCommand() {
 		fmt.Fprintf(os.Stderr, "  AZBLOB_CONTAINER  Azure container name\n")
 		fmt.Fprintf(os.Stderr, "  AZBLOB_PREFIX     Azure blob prefix\n")
 		fmt.Fprintf(os.Stderr, "  AZURE_ACCOUNT    Azure storage account name (used with DefaultAzureCredential)\n")
+		fmt.Fprintf(os.Stderr, "  AZURE_ACCESS_TOKEN  Microsoft Entra access token for Azure Storage (bypasses DefaultAzureCredential)\n")
 		fmt.Fprintf(os.Stderr, "  AZURE_STORAGE_CONNECTION_STRING  Azure connection string (takes precedence over AZURE_ACCOUNT)\n")
 		fmt.Fprintf(os.Stderr, "  COMPRESSION      Enable LZ4 compression (true/false)\n")
 		fmt.Fprintf(os.Stderr, "  ASYNC_BACKEND    Enable async backend writer (true/false)\n")
@@ -548,6 +549,7 @@ func resolveAzBlobConfig() backends.AzBlobConfig {
 		Account:          getEnvWithPrefix("AZURE_ACCOUNT", ""),
 		ConnectionString: getEnvWithPrefix("AZURE_STORAGE_CONNECTION_STRING", ""),
 		SASToken:         getEnvWithPrefix("AZURE_SAS_TOKEN", ""),
+		AccessToken:      getEnvWithPrefix("AZURE_ACCESS_TOKEN", ""),
 		Timeout:          backendTimeout,
 	}
 }
